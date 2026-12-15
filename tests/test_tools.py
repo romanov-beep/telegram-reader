@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from telegram_reader.tools import (
     MAX_PHOTO_ORIGINAL_BYTES, MAX_PHOTO_PREVIEW_BYTES, MAX_RESULT_BYTES,
-    ReadTools, _PHOTO_LOCK, _ResultBudget, _wrap,
+    ReadTools, _FILE_LOCK, _ResultBudget, _wrap,
 )
 
 CHAT = "-1001234567890123"
@@ -63,7 +63,7 @@ class ReadToolsTest(unittest.TestCase):
 
     def test_descriptors_expose_only_read_tools(self):
         descriptors = self.tools.descriptors()
-        self.assertEqual({d["name"] for d in descriptors}, {"telegram_status", "telegram_list_chats", "telegram_read_history", "telegram_search_messages", "telegram_get_message", "telegram_get_photo", "telegram_list_folders", "telegram_search_chats"})
+        self.assertEqual({d["name"] for d in descriptors}, {"telegram_status", "telegram_list_chats", "telegram_read_history", "telegram_search_messages", "telegram_get_message", "telegram_get_photo", "telegram_get_document", "telegram_list_folders", "telegram_search_chats"})
         for descriptor in descriptors:
             self.assertFalse(descriptor["inputSchema"]["additionalProperties"])
             self.assertTrue(descriptor["annotations"]["readOnlyHint"])
@@ -588,7 +588,7 @@ class PhotoToolsTest(unittest.TestCase):
         self.assertEqual([block["type"] for block in result["content"]], ["text"])
 
     def test_overlapping_call_cannot_touch_cache(self):
-        with _PHOTO_LOCK:
+        with _FILE_LOCK:
             self.assertEqual(self.call()["structuredContent"]["error"], "photo_busy")
         self.assertEqual([method for method, _ in self.client.calls], ["getChat"])
 

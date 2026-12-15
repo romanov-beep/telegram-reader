@@ -1,6 +1,8 @@
+# Example for a Codex client connecting over HTTPS with a desktop bearer token.
 # Merge this table into your existing ~/.codex/config.toml; keep other settings.
 # Replace the hostname. Store the init-generated token in the host environment,
 # not in this file. Restart the desktop app after setting its environment.
+# Setup and recovery: ../docs/SETUP.md
 [mcp_servers.telegram_reader]
 url = "https://reader.example.org/mcp"
 bearer_token_env_var = "TG_READER_TOKEN"

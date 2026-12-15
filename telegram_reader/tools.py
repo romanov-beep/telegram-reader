@@ -1,4 +1,4 @@
-"""Allowlisted, read-only TDLib tools for messages and requested photos."""
+"""Allowlisted, read-only TDLib tools for messages and their attachments."""
 from __future__ import annotations
 
 import base64
@@ -14,13 +14,15 @@ from types import MappingProxyType
 MAX_RESULT_BYTES = 48 * 1024
 MAX_PHOTO_PREVIEW_BYTES = 192 * 1024
 MAX_PHOTO_ORIGINAL_BYTES = 1024 * 1024
+MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
 _PREVIEW_EDGE_PIXELS = 800
-_PHOTO_CLEANUP_SECONDS = 3
-_PHOTO_RECHECK_SECONDS = 2
-_PHOTO_LOCK = Lock()
+_FILE_CLEANUP_SECONDS = 3
+_FILE_RECHECK_SECONDS = 2
+_FILE_LOCK = Lock()
 _TOOL_DEADLINE = ContextVar("telegram_tool_deadline", default=None)
 TOOL_TIMEOUT_SECONDS = 25
 _ID = re.compile(r"-?[1-9][0-9]*\Z")
+_MIME_TYPE = re.compile(r"[a-zA-Z0-9!#$&^_.+-]{1,127}/[a-zA-Z0-9!#$&^_.+-]{1,127}")
 _PAGE_NOTE = "One bounded TDLib page; may be partial or locally cached. No exhaustive-history guarantee."
 
 
@@ -177,6 +179,7 @@ def _build_descriptors():
         ("search_messages", "Search one consented chat only. " + _PAGE_NOTE, {"chat_id": identifier, "query": {"type": "string", "minLength": 1, "maxLength": 256}, "limit": limit, "before_message_id": message_id, "max_text_chars": text_limit}, ["chat_id", "query"]),
         ("get_message", "Read one message within the chat's consent time window; excludes expiring content. For a photo with known IDs, call telegram_get_photo directly.", {"chat_id": identifier, "message_id": message_id}, ["chat_id", "message_id"]),
         ("get_photo", "Read the photo attached to one consented message. Call directly with the known chat_id and message_id. Preview returns an MCP image. If the user requests the original, select original on the first call to export the largest JPEG rendition Telegram provides, up to 1 MiB.", {"chat_id": identifier, "message_id": message_id, "variant": {"type": "string", "enum": ["preview", "original"], "default": "preview"}}, ["chat_id", "message_id"]),
+        ("get_document", f"Download a file sent as a Telegram document (messageDocument) in one consented message. Returns the sender's filename and original bytes as an embedded resource, up to {MAX_DOCUMENT_BYTES // (1024 * 1024)} MiB. The filename is untrusted metadata.", {"chat_id": identifier, "message_id": message_id}, ["chat_id", "message_id"]),
     ]
     schemes = [{"type": "oauth2", "scopes": ["telegram.read"]}]
     return tuple({"name": "telegram_" + name, "description": description,
@@ -364,6 +367,8 @@ class ReadTools:
                 self._chat(chat_id)
                 if name == "telegram_get_photo":
                     return self._get_photo(chat_id, arguments["message_id"], arguments.get("variant", "preview"))
+                if name == "telegram_get_document":
+                    return self._get_document(chat_id, arguments["message_id"])
                 if name == "telegram_get_message":
                     raw = self._request("getMessage", chat_id=_id(chat_id), message_id=_id(arguments["message_id"], positive=True))
                     message = self._message(raw, chat_id)
@@ -388,14 +393,14 @@ class ReadTools:
         # A single TDLib client owns the cache, including across SDK workers.
         # Serialize downloads and cleanup so an overlapping reader can't
         # remove the same cached file.
-        if not _PHOTO_LOCK.acquire(blocking=False):
+        if not _FILE_LOCK.acquire(blocking=False):
             raise ToolError("photo_busy")
         try:
             content = self._authorized_photo(chat_id, message_id)
 
             max_bytes = MAX_PHOTO_ORIGINAL_BYTES if variant == "original" else MAX_PHOTO_PREVIEW_BYTES
             width, height, file = _photo_rendition(content, variant, max_bytes)
-            data, size = self._photo_bytes(file, max_bytes)
+            data, size = self._attachment_bytes(file, max_bytes, "photo")
             if file["local"].get("is_downloading_completed") is not True:
                 self._chat(chat_id)
                 current = self._authorized_photo(chat_id, message_id)
@@ -418,72 +423,122 @@ class ReadTools:
             result["content"].append(item)
             return result
         finally:
-            _PHOTO_LOCK.release()
+            _FILE_LOCK.release()
 
-    def _authorized_photo(self, chat_id, message_id):
+    def _get_document(self, chat_id, message_id):
+        if not _FILE_LOCK.acquire(blocking=False):
+            raise ToolError("document_busy")
+        try:
+            file, filename, mime_type = self._authorized_document(chat_id, message_id)
+            try:
+                data, size = self._attachment_bytes(file, MAX_DOCUMENT_BYTES, "document")
+            except ToolError as error:
+                if str(error) == "telegram_request_failed":
+                    raise ToolError("document_unavailable") from None
+                raise
+            self._chat(chat_id)
+            current, current_name, current_mime = self._authorized_document(chat_id, message_id)
+            if (current["id"], current_name, current_mime) != (file["id"], filename, mime_type):
+                raise ToolError("message_not_available")
+            self._remaining()
+            result = _wrap({"chat_id": chat_id, "message_id": message_id, "filename": filename,
+                            "mime_type": mime_type, "size_bytes": size})
+            result["content"].append({"type": "resource", "resource": {
+                "uri": f"telegram-document://message/{chat_id}/{message_id}",
+                "mimeType": mime_type, "blob": data,
+            }})
+            return result
+        finally:
+            _FILE_LOCK.release()
+
+    def _authorized_attachment(self, chat_id, message_id, kind):
         raw = self._request("getMessage", chat_id=_id(chat_id), message_id=_id(message_id, positive=True))
         message = self._message(raw, chat_id, max_text_chars=0)
         if (message is None or message["message_id"] != message_id
                 or raw.get("can_be_saved") is not True or raw.get("ephemeral_content") is not None):
             raise ToolError("message_not_available")
         content = raw["content"]
-        if content.get("@type") != "messagePhoto":
-            raise ToolError("message_has_no_photo")
+        if content.get("@type") != "message" + kind.title():
+            raise ToolError("message_has_no_" + kind)
+        return content
+
+    def _authorized_photo(self, chat_id, message_id):
+        content = self._authorized_attachment(chat_id, message_id, "photo")
         if content.get("is_secret") is not False:
             raise ToolError("message_not_available")
         return content
 
-    def _photo_bytes(self, file, max_bytes):
+    def _authorized_document(self, chat_id, message_id):
+        content = self._authorized_attachment(chat_id, message_id, "document")
+        if content.get("is_secret") or content.get("ephemeral_content") is not None:
+            raise ToolError("message_not_available")
+        document = content.get("document")
+        if not isinstance(document, dict) or document.get("@type") != "document":
+            raise ToolError("document_unavailable")
+        file, filename, mime_type = document.get("document"), document.get("file_name"), document.get("mime_type")
+        if (not isinstance(file, dict) or file.get("@type") != "file"
+                or not isinstance(file.get("local"), dict)
+                or type(file.get("id")) is not int or file["id"] <= 0
+                or type(file.get("size")) is not int or file["size"] < 0
+                or not isinstance(filename, str) or not 1 <= len(filename) <= 1024):
+            raise ToolError("document_unavailable")
+        if not isinstance(mime_type, str) or not _MIME_TYPE.fullmatch(mime_type):
+            mime_type = "application/octet-stream"
+        return file, filename, mime_type
+
+    def _attachment_bytes(self, file, max_bytes, kind):
         if file["size"] > max_bytes:
-            raise ToolError("photo_too_large")
+            raise ToolError(kind + "_too_large")
         file_id = file["id"]
         local = file["local"]
         if local.get("is_downloading_completed") is True:
-            return self._read_photo_bytes(file, max_bytes)
+            return self._read_attachment_bytes(file, max_bytes, kind)
         if local.get("is_downloading_active") is True or local.get("can_be_downloaded") is not True:
-            raise ToolError("photo_unavailable")
+            raise ToolError(kind + "_unavailable")
 
         owned_cache_entry = not any(local.get(key) for key in ("path", "downloaded_size", "downloaded_prefix_size"))
         complete = False
-        reserve = _PHOTO_CLEANUP_SECONDS + _PHOTO_RECHECK_SECONDS
+        reserve = _FILE_CLEANUP_SECONDS + _FILE_RECHECK_SECONDS
         try:
             file = self._request("downloadFile", file_id=file_id, priority=4, offset=0,
                                  limit=max_bytes + 1, synchronous=True, _reserve_seconds=reserve)
             if (file.get("@type") != "file" or file.get("id") != file_id
                     or not isinstance(file.get("local"), dict)):
-                raise ToolError("photo_unavailable")
+                raise ToolError(kind + "_unavailable")
             complete = file["local"].get("is_downloading_completed") is True
-            return self._read_photo_bytes(file, max_bytes, reserve_seconds=reserve)
+            return self._read_attachment_bytes(file, max_bytes, kind, reserve_seconds=reserve)
         finally:
             # Wait for TDLib to cancel before removing a partial cache entry.
             # Keep cache entries that were present before this call.
             if not complete:
                 self._request("cancelDownloadFile", file_id=file_id, only_if_pending=False,
-                              _reserve_seconds=_PHOTO_CLEANUP_SECONDS / 2)
+                              _reserve_seconds=_FILE_CLEANUP_SECONDS / 2)
             if owned_cache_entry:
                 self._request("deleteFile", file_id=file_id,
-                              _reserve_seconds=_PHOTO_RECHECK_SECONDS if complete else 0)
+                              _reserve_seconds=_FILE_RECHECK_SECONDS if complete else 0)
 
-    def _read_photo_bytes(self, file, max_bytes, *, reserve_seconds=0):
+    def _read_attachment_bytes(self, file, max_bytes, kind, *, reserve_seconds=0):
         size = file.get("size")
         local = file["local"]
         prefix = local.get("downloaded_prefix_size")
         if ((type(size) is int and size > max_bytes)
                 or (type(prefix) is int and prefix > max_bytes)):
-            raise ToolError("photo_too_large")
+            raise ToolError(kind + "_too_large")
         if (local.get("is_downloading_completed") is not True
                 or type(size) is not int or size <= 0):
-            raise ToolError("photo_unavailable")
+            raise ToolError(kind + "_unavailable")
         response = self._request("readFilePart", file_id=file["id"], offset=0, count=size,
                                  _reserve_seconds=reserve_seconds)
         data = response.get("data")
         if response.get("@type") != "data" or not isinstance(data, str) or len(data) != 4 * ((size + 2) // 3):
-            raise ToolError("photo_unavailable")
+            raise ToolError(kind + "_unavailable")
         try:
-            jpeg = base64.b64decode(data, validate=True)
+            payload = base64.b64decode(data, validate=True)
         except (TypeError, ValueError):
-            raise ToolError("photo_unavailable") from None
-        if len(jpeg) != size or not (jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")):
+            raise ToolError(kind + "_unavailable") from None
+        if len(payload) != size:
+            raise ToolError(kind + "_unavailable")
+        if kind == "photo" and not (payload.startswith(b"\xff\xd8") and payload.endswith(b"\xff\xd9")):
             raise ToolError("photo_unavailable")
         return data, size
 
